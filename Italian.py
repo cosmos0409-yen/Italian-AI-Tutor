@@ -8,14 +8,14 @@ import speech_recognition as sr
 import asyncio
 import edge_tts
 import pygame
-from google import genai
-from google.genai import types
+from openai import OpenAI
 from datetime import datetime
 import sounddevice as sd
 import numpy as np
 import scipy.io.wavfile as wav
 from PIL import Image
 import re
+from xml.sax.saxutils import escape
 from tkinter import filedialog, messagebox
 import platform
 
@@ -31,7 +31,7 @@ from reportlab.lib import colors
 CONFIG_FILE = "config_italian.json"
 DEFAULT_CONFIG = {
     "api_key": "",
-    "model_name": "gemini-2.0-flash-exp",
+    "model_name": "gpt-5.4-mini",
     "target_language": "Italian",
     "persona": "Friendly Tutor (Maestro Simpatico)",
     "level": "A2",
@@ -43,7 +43,7 @@ DEFAULT_CONFIG = {
     "microphone": None,
     "generate_report": True,
     "mic_threshold": 15,
-    "stt_engine": "Gemini (AI)"
+    "stt_engine": "OpenAI (Whisper)"
 }
 
 SCENARIOS = {
@@ -126,6 +126,11 @@ class ConfigManager:
                 for key, val in DEFAULT_CONFIG.items():
                     if key not in config:
                         config[key] = val
+                # Migrate old Gemini config values
+                if config.get("model_name", "").startswith("gemini"):
+                    config["model_name"] = DEFAULT_CONFIG["model_name"]
+                if config.get("stt_engine") == "Gemini (AI)":
+                    config["stt_engine"] = DEFAULT_CONFIG["stt_engine"]
                 return config
         except Exception:
             return DEFAULT_CONFIG
@@ -197,7 +202,7 @@ class AudioHandler:
     def set_voice(self, voice_key):
         self.voice = ALL_VOICES_MAP.get(voice_key, "it-IT-ElsaNeural")
 
-    def listen(self, gemini_client, stt_engine="Gemini (AI)"):
+    def listen(self, ai_client, stt_engine="OpenAI (Whisper)"):
         # Dynamic Listening with VAD (Voice Activity Detection)
         print("Listening (Smart VAD)...")
         
@@ -276,7 +281,7 @@ class AudioHandler:
                         print("Max duration reached.")
                         break
                     
-                    if not gemini_client:
+                    if not ai_client:
                         break
             
             # Filter out very short noises
@@ -294,15 +299,15 @@ class AudioHandler:
             
             text = ""
             if "Google" in stt_engine:
-                 text = self.transcribe_with_google(temp_wav, gemini_client.target_language)
+                 text = self.transcribe_with_google(temp_wav, ai_client.target_language)
             else:
-                 text = gemini_client.transcribe_audio(temp_wav)
+                 text = ai_client.transcribe_audio(temp_wav)
                  
             print(f"Transcribed: {text}")
             
             try:
                 os.remove(temp_wav)
-            except:
+            except Exception:
                 pass
             
             # Add a cooldown to prevent rapid firing
@@ -319,7 +324,7 @@ class AudioHandler:
             return
         
         # Don't speak if it looks like an API error
-        if "RESOURCE_EXHAUSTED" in text or "429" in text:
+        if any(err in text for err in ["RESOURCE_EXHAUSTED", "429", "rate_limit"]):
             print("API Limit Reached. Skipping TTS.")
             return
 
@@ -361,23 +366,24 @@ class AudioHandler:
         except Exception as e:
             print(f"TTS Error: {e}")
 
-class GeminiClient:
+class OpenAIClient:
     def __init__(self, api_key, model_name, persona, level, scenario, show_translation, target_language="Italian"):
-        self.client = genai.Client(api_key=api_key)
+        self.client = OpenAI(api_key=api_key)
         self.model_name = model_name
         self.show_translation = show_translation
         self.scenario_name = scenario
         self.persona_name = persona
         self.level = level
         self.target_language = target_language
-        
+        self.temperature = 0.7
+
         # Safe get for scenario description
         scenario_desc = SCENARIOS.get(target_language, {}).get(scenario, scenario)
         if scenario == "Random":
             scenario_prompt = f"Randomly pick a common {target_language} scenario and roleplay it."
         else:
             scenario_prompt = f"Roleplay this scenario: {scenario_desc}"
-        
+
         # Safe get for persona prompt
         persona_prompt = PERSONAS.get(target_language, {}).get(persona, persona)
 
@@ -392,53 +398,53 @@ class GeminiClient:
             f"{trans_instruction} "
             "Keep replies concise, helping the conversation flow naturally. "
         )
-        
-        self.chat = self.client.chats.create(
-            model=model_name,
-            config=types.GenerateContentConfig(
-                system_instruction=self.system_instruction,
-                temperature=0.7
-            )
-        )
+
+        # OpenAI uses a messages list instead of a stateful chat session
+        self.messages = [
+            {"role": "system", "content": self.system_instruction}
+        ]
         self.history = []
 
     def send_message(self, text):
         try:
-            response = self.chat.send_message(text)
+            self.messages.append({"role": "user", "content": text})
+            response = self.client.chat.completions.create(
+                model=self.model_name,
+                messages=self.messages,
+                temperature=self.temperature
+            )
+            reply = response.choices[0].message.content
+            self.messages.append({"role": "assistant", "content": reply})
             self.history.append({"role": "user", "parts": [text]})
-            self.history.append({"role": "model", "parts": [response.text]})
-            return response.text
+            self.history.append({"role": "model", "parts": [reply]})
+            return reply
         except Exception as e:
             return f"Error: {str(e)}"
-    
+
     def transcribe_audio(self, file_path):
         try:
             with open(file_path, "rb") as f:
-                audio_bytes = f.read()
-            
-            prompt = f"Transcribe the spoken {self.target_language} in this audio verbatim. Do not translate. Return strictly the transcription."
-            
-            response = self.client.models.generate_content(
-                model=self.model_name,
-                contents=[
-                    types.Part.from_bytes(data=audio_bytes, mime_type="audio/wav"),
-                    prompt
-                ]
-            )
+                lang_code = "it" if "Italian" in self.target_language else "en"
+                response = self.client.audio.transcriptions.create(
+                    model="whisper-1",
+                    file=f,
+                    language=lang_code
+                )
             return response.text.strip()
         except Exception as e:
-            print(f"Gemini STT Error: {e}")
+            print(f"OpenAI Whisper STT Error: {e}")
             return ""
 
     def translate_user_text(self, text):
         prompt = f"Translate the following {self.target_language} text to Traditional Chinese (only output the translation): {text}"
         try:
-            response = self.client.models.generate_content(
+            response = self.client.chat.completions.create(
                 model=self.model_name,
-                contents=prompt
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3
             )
-            return response.text.strip()
-        except:
+            return response.choices[0].message.content.strip()
+        except Exception:
             return ""
 
     def generate_report(self):
@@ -455,8 +461,15 @@ class GeminiClient:
             "- **改進建議 (Actionable Advice)**: 針對未來的具體練習建議。"
         )
         try:
-            response = self.chat.send_message(prompt)
-            return response.text
+            self.messages.append({"role": "user", "content": prompt})
+            response = self.client.chat.completions.create(
+                model=self.model_name,
+                messages=self.messages,
+                temperature=self.temperature
+            )
+            reply = response.choices[0].message.content
+            self.messages.append({"role": "assistant", "content": reply})
+            return reply
         except Exception as e:
             return f"Report Generation Error: {str(e)}"
 
@@ -469,8 +482,8 @@ class ChatBubble(ctk.CTkFrame):
                 img = ctk.CTkImage(Image.open(avatar_path), size=(40, 40))
             else:
                  img = None
-        except:
-            img = None 
+        except Exception:
+            img = None
         self.avatar_label = ctk.CTkLabel(self, text="", image=img)
         bubble_color = "#2B2B2B" if sender == "AI" else "#1F6AA5"
         text_color = "white"
@@ -481,7 +494,7 @@ class ChatBubble(ctk.CTkFrame):
             wraplength=400, 
             text_color=text_color, 
             justify="left",
-            font=("Meiryo", 14) 
+            font=("Arial", 14)
         )
         self.text_label.pack(padx=10, pady=5)
         if sender == "AI":
@@ -502,7 +515,7 @@ class ItalianApp(ctk.CTk):
         
         self.config = ConfigManager.load_config()
         self.audio_handler = AudioHandler(self.config.get("voice"), self.config.get("microphone"), self.config.get("mic_threshold", 15))
-        self.gemini_client = None
+        self.ai_client = None
         self.is_running = False
         self.timer_seconds = 300 
         
@@ -538,7 +551,7 @@ class ItalianApp(ctk.CTk):
         frame.columnconfigure(1, weight=1)
         
         # --- Full Width Section ---
-        ctk.CTkLabel(frame, text="Gemini API Key:", font=("Arial", 14, "bold")).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(10,0))
+        ctk.CTkLabel(frame, text="OpenAI API Key:", font=("Arial", 14, "bold")).grid(row=0, column=0, columnspan=2, sticky="w", padx=10, pady=(10,0))
         self.entry_api_key = ctk.CTkEntry(frame)
         self.entry_api_key.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0,10))
         self.entry_api_key.insert(0, self.config.get("api_key", ""))
@@ -546,7 +559,7 @@ class ItalianApp(ctk.CTk):
         ctk.CTkLabel(frame, text="Model Name:", font=("Arial", 14, "bold")).grid(row=2, column=0, columnspan=2, sticky="w", padx=10, pady=(10,0))
         self.entry_model = ctk.CTkEntry(frame)
         self.entry_model.grid(row=3, column=0, columnspan=2, sticky="ew", padx=10, pady=(0,10))
-        self.entry_model.insert(0, self.config.get("model_name", "gemini-2.0-flash-exp"))
+        self.entry_model.insert(0, self.config.get("model_name", "gpt-5.4-mini"))
 
         # --- Left Column (Content) ---
         # Language
@@ -638,9 +651,9 @@ class ItalianApp(ctk.CTk):
 
         # STT Engine
         ctk.CTkLabel(frame, text="STT Engine (Motore Vocale):", font=("Arial", 14, "bold")).grid(row=10, column=1, sticky="w", padx=10, pady=(10,0))
-        self.option_stt = ctk.CTkOptionMenu(frame, values=["Gemini (AI)", "Google (Standard)"])
+        self.option_stt = ctk.CTkOptionMenu(frame, values=["OpenAI (Whisper)", "Google (Standard)"])
         self.option_stt.grid(row=11, column=1, sticky="ew", padx=10, pady=(0,10))
-        self.option_stt.set(self.config.get("stt_engine", "Gemini (AI)"))
+        self.option_stt.set(self.config.get("stt_engine", "OpenAI (Whisper)"))
 
         # Teacher Avatar
         ctk.CTkLabel(frame, text="Teacher Avatar:", font=("Arial", 14, "bold")).grid(row=12, column=1, sticky="w", padx=10, pady=(10,0))
@@ -703,7 +716,7 @@ class ItalianApp(ctk.CTk):
         if mic_selection and ":" in mic_selection:
             try:
                 mic_index = int(mic_selection.split(":")[0])
-            except:
+            except Exception:
                 pass
 
         # Calculate Threshold from Menu
@@ -747,7 +760,7 @@ class ItalianApp(ctk.CTk):
         if self.saved_label:
             try:
                 self.saved_label.destroy()
-            except:
+            except Exception:
                 pass
             self.saved_label = None
 
@@ -816,7 +829,7 @@ class ItalianApp(ctk.CTk):
         self.chat_frame._parent_canvas.yview_moveto(0.0)
 
         try:
-            self.gemini_client = GeminiClient(
+            self.ai_client = OpenAIClient(
                 self.config["api_key"],
                 self.config["model_name"],
                 self.config["persona"],
@@ -850,8 +863,8 @@ class ItalianApp(ctk.CTk):
         threading.Thread(target=self.finalize_session).start()
 
     def finalize_session(self):
-        if self.gemini_client and self.config.get("generate_report", True):
-            report = self.gemini_client.generate_report()
+        if self.ai_client and self.config.get("generate_report", True):
+            report = self.ai_client.generate_report()
             self.report_display.configure(state="normal")
             self.report_display.delete("1.0", "end")
             self.report_display.insert("end", report)
@@ -863,10 +876,8 @@ class ItalianApp(ctk.CTk):
 
     def audio_loop(self):
         try:
-            intro_response = self.gemini_client.chat.send_message(f"Start the conversation now in {self.gemini_client.target_language}. Briefly greet me.")
-            greeting = intro_response.text
-            self.gemini_client.history.append({"role": "model", "parts": [greeting]})
-        except:
+            greeting = self.ai_client.send_message(f"Start the conversation now in {self.ai_client.target_language}. Briefly greet me.")
+        except Exception:
             greeting = "Ciao! Cominciamo."
         formatted_greeting = greeting.replace("---", "\n\n")
         self.add_message("AI", formatted_greeting)
@@ -875,14 +886,14 @@ class ItalianApp(ctk.CTk):
 
         while self.is_running:
             self.status_label.configure(text="Listening...", text_color="#3498DB")
-            user_text = self.audio_handler.listen(self.gemini_client, self.config.get("stt_engine", "Gemini (AI)"))
+            user_text = self.audio_handler.listen(self.ai_client, self.config.get("stt_engine", "OpenAI (Whisper)"))
             if not self.is_running: break 
             if user_text:
                 bubble = self.add_message("You", user_text)
                 if self.config.get("show_translation", False):
                     threading.Thread(target=self.update_bubble_translation, args=(bubble, user_text)).start()
                 self.status_label.configure(text="Thinking...", text_color="#E67E22")
-                ai_response = self.gemini_client.send_message(user_text)
+                ai_response = self.ai_client.send_message(user_text)
                 formatted_response = ai_response.replace("---", "\n\n")
                 self.add_message("AI", formatted_response)
                 self.status_label.configure(text="Speaking...", text_color="#2CC985")
@@ -891,14 +902,14 @@ class ItalianApp(ctk.CTk):
                 time.sleep(0.5)
 
     def update_bubble_translation(self, bubble, text):
-        if not self.gemini_client: return
-        trans = self.gemini_client.translate_user_text(text)
+        if not self.ai_client: return
+        trans = self.ai_client.translate_user_text(text)
         if trans:
             new_text = f"{text}\n\n{trans}"
             self.after(0, lambda: bubble.update_text(new_text))
 
     def export_pdf(self):
-        if not self.gemini_client or not self.gemini_client.history:
+        if not self.ai_client or not self.ai_client.history:
              messagebox.showinfo("Export", "No conversation data to export.")
              return
 
@@ -991,17 +1002,17 @@ class ItalianApp(ctk.CTk):
             story.append(Paragraph("Italian Practice Report", style_title))
             story.append(Paragraph(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M')}", style_normal))
             story.append(Paragraph(f"Level: {self.config.get('level')}", style_normal))
-            story.append(Paragraph(f"Scenario: {self.gemini_client.scenario_name or self.config.get('scenario')}", style_normal))
-            story.append(Paragraph(f"Persona: {self.gemini_client.persona_name or self.config.get('persona')}", style_normal))
+            story.append(Paragraph(f"Scenario: {self.ai_client.scenario_name or self.config.get('scenario')}", style_normal))
+            story.append(Paragraph(f"Persona: {self.ai_client.persona_name or self.config.get('persona')}", style_normal))
             story.append(Spacer(1, 12))
             
             # Conversation Log
             story.append(Paragraph("Conversation Log:", style_heading))
-            for item in self.gemini_client.history:
+            for item in self.ai_client.history:
                 role = "User" if item["role"] == "user" else "AI"
                 text = item["parts"][0]
-                # Simple coloring for user
-                p_text = f"<b>{role}:</b> {text}"
+                # Escape special characters and add coloring
+                p_text = f"<b>{role}:</b> {escape(text)}"
                 style = ParagraphStyle(
                     'Log', 
                     parent=style_normal, 
@@ -1017,6 +1028,7 @@ class ItalianApp(ctk.CTk):
             
             for line in report_text.split('\n'):
                 if not line.strip(): continue
+                line = escape(line)
                 line = re.sub(r'\*\*(.*?)\*\*', r'<b>\1</b>', line)
                 story.append(Paragraph(line, style_normal))
 

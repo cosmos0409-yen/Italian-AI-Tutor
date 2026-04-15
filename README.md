@@ -1,7 +1,7 @@
 # 🇮🇹 Italian Speaking Practice (Parla Italiano)
 
 一個專為義大利文學習者設計的跨平台口說練習應用程式 (Windows/macOS)。
-結合 Google Gemini AI、Edge TTS 與即時語音識別，提供身臨其境的角色扮演對話體驗。
+結合 OpenAI GPT、Edge TTS 與即時語音識別，提供身臨其境的角色扮演對話體驗。
 
 ![Italian App Screenshot](assets/screenshot_placeholder.png)
 *(請自行將截圖放置於 assets 資料夾)*
@@ -74,14 +74,14 @@ python3 Italian.py
 ```
 
 ### 4. 設定 API Key
-本程式使用 Google Gemini API，請先前往 [Google AI Studio](https://aistudio.google.com/) 申請免費的 API Key。
+本程式使用 OpenAI API，請先前往 [OpenAI Platform](https://platform.openai.com/api-keys) 申請 API Key。
 首次執行程式時，在 "Settings" 分頁輸入您的 Key 即可 (會自動儲存至 `config_italian.json`)。
 
 ## 🚀 操作說明 (User Guide)
 
 ### 1. 初始設定 (Settings)
 *   啟動程式後，請先至 **Settings** 分頁。
-*   輸入 **Gemini API Key** (必填)。
+*   輸入 **OpenAI API Key** (必填)。
 *   選擇您的目標語言、角色 (Persona)、等級 (Level) 與情境 (Scenario)。
 *   確認 **Microphone** 與 **Voice** 設定正確。
 *   點擊 **Save Settings** 儲存設定。
